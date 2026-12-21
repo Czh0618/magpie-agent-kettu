@@ -183,12 +183,16 @@ def sync_claude(home: Path, dry_run: bool) -> None:
 
     env["ANTHROPIC_BASE_URL"] = rewrite_anthropic_base_url(env.get("ANTHROPIC_BASE_URL"))
 
-    src_token = env.get("ANTHROPIC_AUTH_TOKEN")
-    if not (isinstance(src_token, str) and src_token.strip()):
-        dst_env = dst_settings.get("env") if isinstance(dst_settings, dict) else None
-        dst_token = dst_env.get("ANTHROPIC_AUTH_TOKEN") if isinstance(dst_env, dict) else None
-        if isinstance(dst_token, str) and dst_token.strip():
-            env["ANTHROPIC_AUTH_TOKEN"] = dst_token
+    dst_env = dst_settings.get("env") if isinstance(dst_settings, dict) else None
+    if isinstance(dst_env, dict):
+        for key, val in dst_env.items():
+            if key in CLAUDE_MODEL_ENV_KEYS:
+                continue
+            if not (isinstance(val, str) and val.strip()):
+                continue
+            cur = env.get(key)
+            if cur is None or (isinstance(cur, str) and not cur.strip()):
+                env[key] = val
 
     merged["env"] = env
     serialized = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"

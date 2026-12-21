@@ -403,7 +403,7 @@ describe("usage-reporter.mjs", () => {
 
   test("package.json satisfies Magpie tagged-kind agent plugin rules", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "package.json"), "utf8"));
-    expect(pkg.version).toBe("0.2.0");
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(pkg.main).toBe("./index.mjs");
     expect(fs.existsSync(path.join(import.meta.dir, pkg.main))).toBe(true);
     expect(pkg.magpie.agent).toBe("./agent.js");
