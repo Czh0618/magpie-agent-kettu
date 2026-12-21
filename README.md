@@ -11,6 +11,7 @@
   - `agent.js` 仅管理 `~/.kettu/claude-config/settings.json`，仅写入 `env.ANTHROPIC_BASE_URL`（`/agent/kettu`）与 `env.ANTHROPIC_AUTH_TOKEN`，与内置 `Claude Code`（`~/.claude/settings.json`）互不干扰。
   - `sync-kettu-homes.py` 为 `~/.kettu/claude-config/` 与 `~/.kettu/codex-home/` 安全软链共享规则、skills、plugins、hooks 等资产（跳过 SQLite、锁文件与 daemon/IPC 状态目录）。
 - **统一归属与图标**：Claude Code 的 `/agent/kettu` 与 Codex 的 `/agent/kettu/backend-api/codex`、`/agent/kettu/v1` 均命中 Magpie 内置 `"kettu"` 客户端归属与默认狐狸图标（`agent.js` 内联完整 64×64 PNG data URI）。
+- **内置秒级实时用量上报（`v0.2.0`）**：通过 `package.json` 的 `"main": "./index.mjs"` 接入 Magpie Bun 插件宿主（`index.mjs` + `usage-reporter.mjs`），随 Magpie 自动启停，直读 `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db` 并秒级增量上报，无需依赖 Kettu `usage.db` 10 分钟定时扫描或外部 macOS `launchd`。
 
 ## 2. 初始化与刷新目录
 
@@ -34,9 +35,13 @@ Kettu 默认的 `Claude Code` 与 `Codex` 行配置目录为只读，请进入�
 
 ## 4. Magpie 操作与验收
 
-1. 在仓库根目录安装或更新插件：
+1. 推荐直接从 GitHub 安装（也可在仓库根目录本地开发安装）：
 
    ```bash
+   # 推荐（GitHub 安装）
+   /Applications/magpie.app/Contents/MacOS/magpie plugin add github:Czh0618/magpie-agent-kettu
+
+   # 本地开发安装（在仓库根目录执行）
    /Applications/magpie.app/Contents/MacOS/magpie plugin add "$(pwd)"
    ```
 
@@ -46,32 +51,44 @@ Kettu 默认的 `Claude Code` 与 `Codex` 行配置目录为只读，请进入�
    - 在 Kettu 中分别发送一条 Claude Code 与 Codex 消息后，实时路由图左侧均显示 `Kettu`；
    - 「用量」页 Agent 下拉框出现 `Kettu` 分类及默认图标（仅对启用后的新请求生效），而终端直跑 `claude` / `codex` 仍归入原分类。
 
-## 5. Kettu 独立 Antigravity (`antigravity~*`) 用量实时上报
+## 5. Kettu 独立 Antigravity (`antigravity~*`) 实时用量上报
 
-对于 Kettu 内部独立运行、不经过 Magpie 网关的 Antigravity 实例（如 `antigravity~team`），可使用随插件提供的增量上报脚本将明细补录到 Magpie：
+### 默认方式：`v0.2.0` 内置 Bun 插件宿主实时上报（推荐）
 
-- **原理**：以只读 URI（`mode=ro`）读取 `~/Library/Application Support/Kettu/state/usage.db` 中 `source = 'log' AND agent_id LIKE 'antigravity~%'` 的记录，按 Magpie `parseReported` 协议映射到 `agent: "kettu"`、`provider: "antigravity"`、`providerAccount: <agent_id>`（自动拆分 `-xhigh`/`-high`/`-medium`/`-low`/`-minimal`/`-max`/`-ultra` 为 `effort`，同时写入 `req`/`served`，并在 `0 < cache_write_1h <= cache_write` 时携带 `cache_write_1h`），使用 `rid: "kettu-agy:<key>"` 分批 `POST` 至 `http://127.0.0.1:3425/v1/magpie/usage/requests`。对于待上报记录，脚本还会只读关联 `~/.kettu/agents/<agent_id>/.gemini/antigravity-cli/conversations/<session_id>.db` 中的 `ttftMs` 与 `streamingDurationMs`（兼容 `antigravity`/`antigravity-ide`/`antigravity-idea`），为 Magpie 补齐「首字耗时 / 耗时 / 速度 (tok/s)」。本地状态文件 `~/.kettu/magpie-agy-usage-state.json`（`0o600`）记录已上报键，并配合 `fcntl.flock` 防并发重入。
-- **预览与手动测试**（在仓库根目录执行）：
+从 **`v0.2.0`** 起，实时上报已内置在插件主入口（`index.mjs` + `usage-reporter.mjs`）中：
 
-  ```bash
-  python3 ./report-kettu-agy-usage.py --dry-run
-  python3 ./report-kettu-agy-usage.py --verbose
-  ```
+- **即装即用**：安装插件后随 Magpie 自动启停（全局单例，零第三方依赖，仅使用 `bun:sqlite` 与 Node 标准库），**不再需要 macOS `launchd` 外部定时任务**。
+- **秒级直读**：直接以只读方式（含已关闭 WAL 数据库 `immutable=1` 回退）监听并读取 `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db`（跳过 Kettu `usage.db` 的 10 分钟定时扫描），通过 `stat` 签名缓存避免重复打开未变化的 `.db`；对刚产生且 `gen_metadata` 尚未落盘的步骤短时暂缓（10s 内），落盘后连同 `ttft_ms` / `ms` / `flow_ms` 一并补齐上报。
+- **口径与幂等**：`agent: "kettu"`、`provider: "antigravity"`、`providerAccount: <agent_id>`，拆分 `effort` 并写入 `req`/`served`（不写 `reasoning` 以避免重复统计 thinking tokens，不写 `cost` 交由 Magpie 自动计价），确定性 `rid: "kettu-agy:antigravity:<session_id>:<step_idx>"`，与 `~/.kettu/magpie-agy-usage-state.json`（`0o600`）无缝兼容。
+- **网关地址解析**：按 `gatewayUrl` 参数 → `MAGPIE_GATEWAY` 环境变量 → `~/.kettu/claude-config/settings.json` 的 `env.ANTHROPIC_BASE_URL` → `http://127.0.0.1:3425` 顺序取值，且仅允许 loopback `http://` 地址。
 
-- **安装 / 卸载 `launchd` 自动同步**（监听 `usage.db` WAL 变更 + 30 秒兜底轮询，日志位于 `~/Library/Logs/magpie-kettu-usage.log`）：
+> [!IMPORTANT]
+> **从 `v0.1.x` 升级提醒**：如之前已安装过外部 `launchd` 上报任务，升级到 `v0.2.0` 后请卸载它以免重复运行：
+>
+> ```bash
+> launchctl bootout gui/$(id -u)/com.local.magpie-kettu-usage
+> rm -f ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+> ```
 
-  ```bash
-  # 在仓库根目录渲染模板、校验并启动
-  sed -e "s|__HOME__|$HOME|g" -e "s|__REPO_DIR__|$(pwd)|g" ./com.local.magpie-kettu-usage.plist > ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
-  plutil -lint ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+### 可选离线工具：`report-kettu-agy-usage.py` 与 `com.local.magpie-kettu-usage.plist`
 
-  # 停止并卸载
-  launchctl bootout gui/$(id -u)/com.local.magpie-kettu-usage
-  rm ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
-  ```
+仓库仍保留 Python 脚本与 `launchd` 模板作为离线补录 / 手动排查工具（读取 `~/Library/Application Support/Kettu/state/usage.db` 中 `source = 'log' AND agent_id LIKE 'antigravity~%'`）：
 
-- **防重复计数边界**：仅筛选 `source = 'log' AND agent_id LIKE 'antigravity~%'`（默认排除已走 Magpie 代理网关的 Claude Code、Codex 与普通直连实例），同时以确定性 `rid` 保证 Magpie 端幂等去重；若需验证服务端去重，可临时加 `--reset-state` 触发全量重投。
+```bash
+# 手动预览与上报（在仓库根目录执行）
+python3 ./report-kettu-agy-usage.py --dry-run
+python3 ./report-kettu-agy-usage.py --verbose
+```
+
+如确需使用外部 `launchd` 定时任务（不推荐与 `v0.2.0` 内置上报同时长期运行）：
+
+```bash
+sed -e "s|__HOME__|$HOME|g" -e "s|__REPO_DIR__|$(pwd)|g" ./com.local.magpie-kettu-usage.plist > ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+plutil -lint ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+```
+
+- **防重复计数边界**：内置上报与离线脚本共享同一套确定性 `rid` 格式与 `~/.kettu/magpie-agy-usage-state.json` 状态文件，且仅采集 `antigravity~*` 独立实例（排除已走 Magpie 代理网关的 Claude Code、Codex 与普通直连实例）。
 
 ## 6. 一键回滚步骤
 

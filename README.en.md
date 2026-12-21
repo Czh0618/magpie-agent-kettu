@@ -11,6 +11,7 @@ Integrate **Kettu** into Magpie as a pure-proxy agent with no locked default mod
   - `agent.js` manages only `~/.kettu/claude-config/settings.json`, writing only `env.ANTHROPIC_BASE_URL` (`/agent/kettu`) and `env.ANTHROPIC_AUTH_TOKEN`, without interfering with built-in `Claude Code` (`~/.claude/settings.json`).
   - `sync-kettu-homes.py` safely symlinks shared rules, skills, plugins, hooks, and related assets into `~/.kettu/claude-config/` and `~/.kettu/codex-home/` (explicitly skipping SQLite databases, lock files, and daemon/IPC state directories).
 - **Unified attribution and icon**: Requests through Claude Code's `/agent/kettu` and Codex's `/agent/kettu/backend-api/codex` and `/agent/kettu/v1` all match Magpie's built-in `"kettu"` client attribution and default fox icon (with the full 64×64 PNG data URI inlined in `agent.js`).
+- **Built-in sub-second live usage reporting (`v0.2.0`)**: Registers `index.mjs` + `usage-reporter.mjs` via `package.json`'s `"main": "./index.mjs"` inside Magpie's Bun plugin host, starting and stopping automatically with Magpie and reading `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db` directly—eliminating Kettu `usage.db`'s 10-minute polling lag and external macOS `launchd` setup.
 
 ## 2. Initialize & Refresh Isolated Homes
 
@@ -34,9 +35,13 @@ The config directories on Kettu's default `Claude Code` and `Codex` rows are rea
 
 ## 4. Magpie Setup & Verification
 
-1. Install or update the plugin from the repository root:
+1. Install from GitHub (recommended), or locally from the repository root for development:
 
    ```bash
+   # Recommended (GitHub)
+   /Applications/magpie.app/Contents/MacOS/magpie plugin add github:Czh0618/magpie-agent-kettu
+
+   # Local development (run from the repository root)
    /Applications/magpie.app/Contents/MacOS/magpie plugin add "$(pwd)"
    ```
 
@@ -48,30 +53,42 @@ The config directories on Kettu's default `Claude Code` and `Codex` rows are rea
 
 ## 5. Live Usage Reporting for Standalone Kettu Antigravity (`antigravity~*`)
 
-For standalone Antigravity instances running inside Kettu that bypass Magpie's gateway (such as `antigravity~team`), the bundled incremental reporter backfills their per-call usage into Magpie:
+### Default: Built-in Bun Plugin Host Reporter (`v0.2.0`, Recommended)
 
-- **How it works**: Opens `~/Library/Application Support/Kettu/state/usage.db` in read-only URI mode (`mode=ro`), queries rows matching `source = 'log' AND agent_id LIKE 'antigravity~%'`, and maps them per Magpie's `parseReported` contract to `agent: "kettu"`, `provider: "antigravity"`, and `providerAccount: <agent_id>` (splitting `-xhigh`/`-high`/`-medium`/`-low`/`-minimal`/`-max`/`-ultra` into `effort`, populating `req`/`served`, and including `cache_write_1h` only when `0 < cache_write_1h <= cache_write`), then `POST`s batches with `rid: "kettu-agy:<key>"` to `http://127.0.0.1:3425/v1/magpie/usage/requests`. For pending rows only, it also reads `ttftMs` and `streamingDurationMs` read-only from `~/.kettu/agents/<agent_id>/.gemini/antigravity-cli/conversations/<session_id>.db` (falling back across `antigravity`/`antigravity-ide`/`antigravity-idea`) so Magpie displays TTFT, duration, and speed (`tok/s`). Incremental progress is persisted in `~/.kettu/magpie-agy-usage-state.json` (`0o600`), guarded against concurrent runs with `fcntl.flock`.
-- **Preview & manual test** (run from the repository root):
+Starting in **`v0.2.0`**, live reporting is built right into the plugin entry point (`index.mjs` + `usage-reporter.mjs`):
 
-  ```bash
-  python3 ./report-kettu-agy-usage.py --dry-run
-  python3 ./report-kettu-agy-usage.py --verbose
-  ```
+- **Zero external setup**: Starts and stops automatically with Magpie as a global singleton with zero third-party dependencies (uses only `bun:sqlite` and Node built-ins)—**no macOS `launchd` job required**.
+- **Direct real-time reads**: Watches and reads `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db` directly in read-only mode (with `immutable=1` fallback for closed WAL DBs), bypassing Kettu `usage.db`'s 10-minute timer. Uses `stat` signature caching to avoid reopening unchanged DBs and briefly defers fresh steps (< 10s) whose `gen_metadata` has not flushed yet so `ttft_ms` / `ms` / `flow_ms` arrive intact.
+- **Attribution & idempotency**: Reports `agent: "kettu"`, `provider: "antigravity"`, `providerAccount: <agent_id>`, splits `effort`, writes `req`/`served` (omits `reasoning` because `outputTokens` already includes thinking tokens, and omits `cost` so Magpie prices automatically), uses deterministic `rid: "kettu-agy:antigravity:<session_id>:<step_idx>"`, and shares `~/.kettu/magpie-agy-usage-state.json` (`0o600`).
+- **Gateway origin resolution**: Checks explicit `gatewayUrl` → `MAGPIE_GATEWAY` env var → `env.ANTHROPIC_BASE_URL` in `~/.kettu/claude-config/settings.json` → `http://127.0.0.1:3425`, accepting loopback `http://` origins only.
 
-- **Install / uninstall `launchd` auto-sync** (watches `usage.db` WAL changes with a 30-second fallback interval; logs to `~/Library/Logs/magpie-kettu-usage.log`):
+> [!IMPORTANT]
+> **Upgrading from `v0.1.x`**: If you previously installed the external `launchd` reporter, unload it after upgrading to `v0.2.0`:
+>
+> ```bash
+> launchctl bootout gui/$(id -u)/com.local.magpie-kettu-usage
+> rm -f ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+> ```
 
-  ```bash
-  # Render the template from the repository root, lint, and start
-  sed -e "s|__HOME__|$HOME|g" -e "s|__REPO_DIR__|$(pwd)|g" ./com.local.magpie-kettu-usage.plist > ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
-  plutil -lint ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+### Optional Offline Tooling: `report-kettu-agy-usage.py` & `com.local.magpie-kettu-usage.plist`
 
-  # Stop and uninstall
-  launchctl bootout gui/$(id -u)/com.local.magpie-kettu-usage
-  rm ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
-  ```
+The repository still keeps the Python script and `launchd` template for manual offline backfill or troubleshooting (reads `source = 'log' AND agent_id LIKE 'antigravity~%'` from `~/Library/Application Support/Kettu/state/usage.db`):
 
-- **Double-counting safeguards**: Only rows matching `source = 'log' AND agent_id LIKE 'antigravity~%'` are selected (excluding Claude Code, Codex, and regular direct instances already routed through Magpie's gateway), and deterministic `rid` values guarantee server-side idempotent deduplication. Pass `--reset-state` temporarily if you want to replay all rows and verify server-side deduplication.
+```bash
+# Manual preview and run (from the repository root)
+python3 ./report-kettu-agy-usage.py --dry-run
+python3 ./report-kettu-agy-usage.py --verbose
+```
+
+If you still want an external `launchd` job (not recommended alongside the built-in `v0.2.0` reporter):
+
+```bash
+sed -e "s|__HOME__|$HOME|g" -e "s|__REPO_DIR__|$(pwd)|g" ./com.local.magpie-kettu-usage.plist > ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+plutil -lint ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.magpie-kettu-usage.plist
+```
+
+- **Double-counting safeguards**: Both the built-in reporter and the offline script share the same deterministic `rid` format and `~/.kettu/magpie-agy-usage-state.json` state file, and collect only standalone `antigravity~*` instances (excluding Claude Code, Codex, and regular direct instances routed through Magpie's gateway).
 
 ## 6. One-Click Rollback
 
