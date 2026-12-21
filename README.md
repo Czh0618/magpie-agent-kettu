@@ -1,5 +1,7 @@
 # magpie-agent-kettu
 
+**简体中文** | [English](./README.en.md)
+
 将 **Kettu** 以无默认模型的纯代理方式接入 Magpie，并通过独立配置目录软链共享资产，使 Kettu 内的 Claude Code 与 Codex 统一归入 `Kettu` 的实时路由与用量分类，同时与终端原生 `Claude Code` / `Codex` 双绿灯零冲突。
 
 ## 1. 架构说明
