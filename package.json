@@ -1,0 +1,15 @@
+{
+  "name": "magpie-agent-kettu",
+  "version": "0.1.0",
+  "description": "Kettu pure-proxy Magpie agent via isolated ~/.kettu/claude-config/settings.json and /agent/kettu, paired with Codex config sync and standalone Antigravity usage reporting.",
+  "repository": "https://github.com/Czh0618/magpie-agent-kettu",
+  "license": "MIT",
+  "type": "module",
+  "magpie": {
+    "agent": "./agent.js",
+    "summary": {
+      "en": "Pure-proxy Kettu integration for Magpie: routes via isolated ~/.kettu/claude-config/settings.json and /agent/kettu without locking a default model (coexists with built-in Claude Code), plus Codex config sync and live standalone Antigravity (antigravity~*) usage reporting.",
+      "zh": "无默认模型纯代理方式将 Kettu 接入 Magpie：通过独立 ~/.kettu/claude-config/settings.json 经 /agent/kettu 转发（与内置 Claude Code 共存零冲突），配合独立 Codex 配置同步与 Kettu 独立 Antigravity（antigravity~*）实时用量上报。"
+    }
+  }
+}
