@@ -7,8 +7,11 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 DEFAULT_GATEWAY_ROOT = "http://127.0.0.1:3425"
@@ -57,12 +60,70 @@ CODEX_SHARED_ASSETS = [
 ]
 
 
+def is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None and isjunction(path):
+            return True
+        try:
+            st = os.lstat(path)
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+        except OSError:
+            return False
+    return False
+
+
 def resolve_link_target(link_path: Path) -> Path:
-    raw = os.readlink(link_path)
-    target = Path(raw)
-    if not target.is_absolute():
-        target = link_path.parent / target
-    return target.resolve(strict=False)
+    try:
+        return link_path.resolve(strict=False)
+    except OSError:
+        raw = os.readlink(link_path)
+        target = Path(raw)
+        if not target.is_absolute():
+            target = link_path.parent / target
+        return target.resolve(strict=False)
+
+
+def create_link(src: Path, dst: Path) -> str:
+    if os.name != "nt":
+        dst.symlink_to(src)
+        return "symlink"
+    is_dir = src.is_dir()
+    try:
+        dst.symlink_to(src, target_is_directory=is_dir)
+        return "symlink"
+    except OSError:
+        if is_dir:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst), str(src)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return "junction"
+        try:
+            os.link(src, dst)
+            return "hardlink"
+        except OSError:
+            shutil.copy2(src, dst)
+            print(f"[info] copied (no symlink privilege; rerun script to refresh): {dst}")
+            return "copied"
+
+
+def format_link_stats(stats: dict[str, int]) -> str:
+    base = (
+        f"symlinks: created={stats['created']}, ok={stats['ok']}, "
+        f"skipped_missing={stats['missing_src']}, conflicts={stats['conflict']}"
+    )
+    extras = [
+        f"{kind}={stats[kind]}"
+        for kind in ("junction", "hardlink", "copied")
+        if stats.get(kind, 0) > 0
+    ]
+    return f"{base}, {', '.join(extras)}" if extras else base
 
 
 def sync_symlinks(
@@ -71,14 +132,22 @@ def sync_symlinks(
     names: list[str],
     dry_run: bool,
 ) -> dict[str, int]:
-    stats = {"created": 0, "ok": 0, "missing_src": 0, "conflict": 0}
+    stats = {
+        "created": 0,
+        "ok": 0,
+        "missing_src": 0,
+        "conflict": 0,
+        "junction": 0,
+        "hardlink": 0,
+        "copied": 0,
+    }
     for name in names:
         src = src_root / name
         dst = dst_root / name
         if not src.exists():
             stats["missing_src"] += 1
             continue
-        if dst.is_symlink():
+        if is_link_or_junction(dst):
             if resolve_link_target(dst) == src.resolve(strict=False):
                 stats["ok"] += 1
             else:
@@ -93,7 +162,9 @@ def sync_symlinks(
         if dry_run:
             print(f"[dry-run] symlink {dst} -> {src}")
         else:
-            dst.symlink_to(src)
+            kind = create_link(src, dst)
+            if kind in ("junction", "hardlink", "copied"):
+                stats[kind] += 1
     return stats
 
 
@@ -109,8 +180,17 @@ def atomic_write_text(target: Path, content: str, mode: int = 0o600) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
+        if os.name != "nt":
+            os.chmod(tmp_path, mode)
+        delays = (0.05, 0.15, 0.3)
+        for attempt in range(len(delays) + 1):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except PermissionError:
+                if attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -147,10 +227,7 @@ def sync_claude(home: Path, dry_run: bool) -> None:
         dst_dir.mkdir(parents=True, exist_ok=True)
 
     stats = sync_symlinks(src_dir, dst_dir, CLAUDE_SHARED_ASSETS, dry_run)
-    print(
-        f"symlinks: created={stats['created']}, ok={stats['ok']}, "
-        f"skipped_missing={stats['missing_src']}, conflicts={stats['conflict']}"
-    )
+    print(format_link_stats(stats))
 
     src_claude_json = home / ".claude.json"
     dst_claude_json = dst_dir / ".claude.json"
@@ -246,22 +323,53 @@ def split_toml_sections(content: str) -> list[tuple[str | None, list[str]]]:
     return sections
 
 
-def append_codex_hooks_state(content: str, home: Path) -> tuple[str, int]:
-    src_hooks_path = str(home / ".codex" / "hooks.json")
-    dst_hooks_path = str(home / ".kettu" / "codex-home" / "hooks.json")
-    src_prefix = f'hooks.state."{src_hooks_path}:'
-    dst_prefix = f'hooks.state."{dst_hooks_path}:'
+def escape_toml_basic_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def append_codex_hooks_state(
+    content: str,
+    home: Path | None = None,
+    *,
+    src_hooks_path: str | None = None,
+    dst_hooks_path: str | None = None,
+) -> tuple[str, int]:
+    if src_hooks_path is None:
+        if home is None:
+            raise ValueError("home or src_hooks_path must be provided")
+        src_hooks_path = str(home / ".codex" / "hooks.json")
+    if dst_hooks_path is None:
+        if home is None:
+            raise ValueError("home or dst_hooks_path must be provided")
+        dst_hooks_path = str(home / ".kettu" / "codex-home" / "hooks.json")
+
+    patterns = (
+        (
+            f'hooks.state."{escape_toml_basic_string(src_hooks_path)}:',
+            f'hooks.state."{escape_toml_basic_string(dst_hooks_path)}:',
+            '"',
+        ),
+        (
+            f"hooks.state.'{src_hooks_path}:",
+            f"hooks.state.'{dst_hooks_path}:",
+            "'",
+        ),
+    )
 
     sections = split_toml_sections(content)
     existing_headers = {h for h, _ in sections if h is not None}
 
     additions: list[str] = []
     for header, lines in sections:
-        if header is None or not header.startswith(src_prefix) or not header.endswith('"'):
+        if header is None:
             continue
-        suffix = header[len(src_prefix):]
-        target_header = f"{dst_prefix}{suffix}"
-        if target_header in existing_headers:
+        target_header: str | None = None
+        for src_prefix, dst_prefix, quote in patterns:
+            if header.startswith(src_prefix) and header.endswith(quote):
+                suffix = header[len(src_prefix):]
+                target_header = f"{dst_prefix}{suffix}"
+                break
+        if target_header is None or target_header in existing_headers:
             continue
         body_lines = list(lines[1:])
         while body_lines and not body_lines[-1].strip():
@@ -294,10 +402,7 @@ def sync_codex(home: Path, dry_run: bool) -> None:
         dst_dir.mkdir(parents=True, exist_ok=True)
 
     stats = sync_symlinks(src_dir, dst_dir, CODEX_SHARED_ASSETS, dry_run)
-    print(
-        f"symlinks: created={stats['created']}, ok={stats['ok']}, "
-        f"skipped_missing={stats['missing_src']}, conflicts={stats['conflict']}"
-    )
+    print(format_link_stats(stats))
 
     src_config_path = src_dir / "config.toml"
     dst_config_path = dst_dir / "config.toml"

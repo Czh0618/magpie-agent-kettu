@@ -883,10 +883,24 @@ export function saveReportedKeys(statePath, keysSet) {
   const tmpName = `.${path.basename(statePath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(dir, tmpName);
   const content = JSON.stringify({ reported_keys: Array.from(keysSet).sort() }, null, 2) + "\n";
+  const retryDelays = [20, 50, 100];
+  const retryCodes = new Set(["EPERM", "EBUSY", "EACCES"]);
   try {
     fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-    fs.chmodSync(tmpPath, 0o600);
-    fs.renameSync(tmpPath, statePath);
+    if (process.platform !== "win32") {
+      fs.chmodSync(tmpPath, 0o600);
+    }
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, statePath);
+        break;
+      } catch (renameErr) {
+        if (!retryCodes.has(renameErr?.code) || attempt >= retryDelays.length) {
+          throw renameErr;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryDelays[attempt]);
+      }
+    }
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);

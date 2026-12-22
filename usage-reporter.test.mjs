@@ -10,6 +10,7 @@ import {
   readConversationUsage,
   resolveGatewayOrigin,
   syncOnce,
+  toImmutableFileUri,
 } from "./usage-reporter.mjs";
 
 function encVarint(val) {
@@ -340,7 +341,9 @@ describe("usage-reporter.mjs", () => {
       expect(r1.reported).toBe(3);
       expect(r1.endpointReached).toBe(true);
       expect(batches.map((b) => b.length)).toEqual([2, 1]);
-      expect(fs.statSync(statePath).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") {
+        expect(fs.statSync(statePath).mode & 0o777).toBe(0o600);
+      }
       const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
       expect(saved.reported_keys.length).toBe(3);
 
@@ -399,6 +402,16 @@ describe("usage-reporter.mjs", () => {
         }),
       ).toBe(DEFAULT_GATEWAY_ORIGIN);
     });
+  });
+
+  test("toImmutableFileUri encodes Windows drive and space paths", () => {
+    expect(
+      toImmutableFileUri(
+        "C:\\Users\\Alice Smith\\.kettu\\agents\\antigravity~team\\.gemini\\antigravity-cli\\conversations\\sess-1.db",
+      ),
+    ).toBe(
+      "file:///C:/Users/Alice%20Smith/.kettu/agents/antigravity~team/.gemini/antigravity-cli/conversations/sess-1.db?mode=ro&immutable=1",
+    );
   });
 
   test("package.json satisfies Magpie tagged-kind agent plugin rules", () => {

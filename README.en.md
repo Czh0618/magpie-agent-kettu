@@ -17,11 +17,14 @@ Integrate **Kettu** into Magpie with a pure-proxy Agents-page toggle, unified Li
 Search for and install **Kettu** (`magpie-agent-kettu`) under `Plugins › Discover` in Magpie, or run:
 
 ```bash
-# Recommended (npm)
+# macOS (recommended via npm)
 /Applications/magpie.app/Contents/MacOS/magpie plugin add magpie-agent-kettu
 
 # Or from GitHub
 /Applications/magpie.app/Contents/MacOS/magpie plugin add github:Czh0618/magpie-agent-kettu
+
+# Windows PowerShell / when magpie is on PATH
+magpie plugin add magpie-agent-kettu
 ```
 
 > [!TIP]
@@ -32,11 +35,18 @@ Search for and install **Kettu** (`magpie-agent-kettu`) under `Plugins › Disco
 Run the bundled idempotent sync script directly (no repository clone needed; original `~/.claude/*` and `~/.codex/*` files are never modified):
 
 ```bash
+# macOS
 python3 ~/.config/magpie/plugins/node_modules/magpie-agent-kettu/sync-kettu-homes.py --dry-run
 python3 ~/.config/magpie/plugins/node_modules/magpie-agent-kettu/sync-kettu-homes.py
 ```
 
-This generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/config.toml`, symlinks shared rules, skills, plugins, and hooks, and rewrites the gateway prefix to `/agent/kettu`.
+```powershell
+# Windows (PowerShell)
+python "$env:USERPROFILE\.config\magpie\plugins\node_modules\magpie-agent-kettu\sync-kettu-homes.py" --dry-run
+python "$env:USERPROFILE\.config\magpie\plugins\node_modules\magpie-agent-kettu\sync-kettu-homes.py"
+```
+
+This generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/config.toml`, symlinks shared rules, skills, plugins, and hooks, and rewrites the gateway prefix to `/agent/kettu`. On Windows without Administrator or Developer Mode privileges, directories fall back to NTFS Junctions and files fall back to hardlinks or copies.
 
 ### Step 3: Add custom agent instances in Kettu and enable the toggle
 
@@ -56,6 +66,7 @@ This generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/c
 - **Routing**: `agent.js` (with plugin `id: "kettu-app"` to avoid Magpie's reserved built-in ID `"kettu"`) manages only the `/agent/kettu` base URL and auth token in `~/.kettu/claude-config/settings.json` without locking a default model.
 - **Real-time usage reporting**: `index.mjs` and `usage-reporter.mjs` run inside Magpie's built-in Bun plugin host (zero third-party dependencies, using only `bun:sqlite` and Node built-ins). They read `conversations/*.db` strictly read-only (with `immutable=1` fallback for closed WAL databases), report exclusively to the local loopback Magpie gateway (`POST /v1/magpie/usage/requests`), and stay idempotent via deterministic `rid` keys and `~/.kettu/magpie-agy-usage-state.json` (`0o600`).
 - **Safety**: Never modifies `~/.claude/*`, `~/.codex/*`, or Kettu application files, and never logs or uploads secrets.
+- **Platform support**: Verified end-to-end on macOS; Windows paths and fallback logic are adapted (pending verification on a physical Windows machine).
 
 ## 5. Uninstall & Rollback
 
@@ -63,7 +74,11 @@ This generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/c
 2. Disconnect `Kettu` in Magpie and remove the plugin:
 
    ```bash
+   # macOS
    /Applications/magpie.app/Contents/MacOS/magpie plugin rm magpie-agent-kettu
+
+   # Windows PowerShell / when magpie is on PATH
+   magpie plugin rm magpie-agent-kettu
    ```
 
 3. If you want to clean up the isolated directories, first confirm there are no session records you need to keep, then manually remove `~/.kettu/claude-config`, `~/.kettu/codex-home`, and `~/.kettu/magpie-agy-usage-state.json` (original `~/.claude/*` and `~/.codex/*` files remain untouched).

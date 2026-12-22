@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-kettu",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Kettu pure-proxy Magpie agent via isolated ~/.kettu/claude-config/settings.json and /agent/kettu, with built-in sub-second live usage reporting for standalone Antigravity (antigravity~*) and Codex config sync.",
   "main": "./index.mjs",
   "repository": {
