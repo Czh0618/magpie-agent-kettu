@@ -2,7 +2,7 @@
 
 简体中文: [README.md](./README.md) | **English**
 
-Integrate **Kettu** into Magpie with a pure-proxy Agents-page toggle, unified Live Routing and Usage attribution for Claude Code and Codex, and built-in real-time usage reporting for standalone Kettu Antigravity instances.
+Unofficial Magpie plugin integrating **Kettu** with a pure-proxy Agents-page toggle, unified Live Routing and Usage attribution for Claude Code and Codex, and built-in real-time usage reporting for standalone Kettu Antigravity instances.
 
 ## 1. Features
 
@@ -14,7 +14,7 @@ Integrate **Kettu** into Magpie with a pure-proxy Agents-page toggle, unified Li
 
 ### Step 1: Install and enable the plugin
 
-Search for and install **Kettu** (`magpie-agent-kettu`) under `Plugins › Discover` in Magpie, or run:
+Search for and install **Kettu Bridge** (`magpie-agent-kettu`) under `Plugins › Discover` in Magpie, or run:
 
 ```bash
 # macOS (recommended via npm)

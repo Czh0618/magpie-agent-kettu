@@ -421,7 +421,7 @@ describe("usage-reporter.mjs", () => {
     expect(fs.existsSync(path.join(import.meta.dir, pkg.main))).toBe(true);
     expect(pkg.magpie.agent).toBe("./agent.js");
     expect(fs.existsSync(path.join(import.meta.dir, pkg.magpie.agent))).toBe(true);
-    expect(pkg.magpie.name).toBe("Kettu");
+    expect(pkg.magpie.name).toBe("Kettu Bridge");
     expect(pkg.magpie.icon).toBe(agent.icon);
     expect(pkg.magpie.icon.length).toBe(9550);
     // tagged-kind classification: has magpie.agent -> kind === "agent"
