@@ -231,6 +231,15 @@ export function decodeModelEnum(raw) {
   return PLACEHOLDER_MODELS[key] ?? key;
 }
 
+function rawModelEnum(raw) {
+  if (raw == null) return "";
+  if (typeof raw === "string" && !/^\d+$/.test(raw.trim())) return raw.trim();
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  if (KNOWN_MODEL_ENUMS[num]) return `MODEL_ENUM_${num}`;
+  return `MODEL_PLACEHOLDER_M${num >= 1000 ? num - 1000 : num}`;
+}
+
 function isSentinelModel(name) {
   if (!name || typeof name !== "string") return true;
   const lower = name.trim().toLowerCase();
@@ -261,6 +270,22 @@ export function normalizeModel(name) {
   return clean;
 }
 
+function displayEffort(name) {
+  return /\((xhigh|high|medium|low|minimal|max|ultra)\)\s*$/i.exec(name)?.[1]?.toLowerCase();
+}
+
+function withDisplayEffort(model, displayName) {
+  const effort = displayEffort(displayName);
+  const normalized = normalizeModel(model);
+  if (!normalized || !effort) return normalized;
+  return `${splitModelEffort(normalized).baseModel}-${effort}`;
+}
+
+function responseModelName(model, displayName) {
+  const normalized = normalizeModel(model);
+  return splitModelEffort(normalized).effort ? normalized : withDisplayEffort(normalized, displayName);
+}
+
 function normalizeDisplayName(name) {
   if (!name || typeof name !== "string") return "";
   const cleaned = name
@@ -269,20 +294,27 @@ function normalizeDisplayName(name) {
     .replace(/[^a-zA-Z0-9._-]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
-  return normalizeModel(cleaned);
+  return withDisplayEffort(cleaned, name);
 }
 
-function lookupPlaceholder(key, placeholderMap) {
+function displayKey(name) {
+  return `display:${name.trim().toLowerCase()}`;
+}
+
+function learnedName(map, key) {
+  const value = map?.get(key);
+  return typeof value === "string" ? value : value?.model || "";
+}
+
+function lookupPlaceholder(key) {
   if (!key || typeof key !== "string") return "";
   const trimmed = key.trim();
   if (!trimmed || isSentinelModel(trimmed)) return "";
   const upper = trimmed.toUpperCase();
-  if (placeholderMap) {
-    const dyn = placeholderMap.get(trimmed) || placeholderMap.get(upper);
-    if (dyn && isConcreteModel(dyn)) return normalizeModel(dyn);
-  }
   const stat = PLACEHOLDER_MODELS[trimmed] || PLACEHOLDER_MODELS[upper];
   if (stat) return normalizeModel(stat);
+  const knownEnum = /^MODEL_ENUM_(\d+)$/i.exec(trimmed);
+  if (knownEnum) return normalizeModel(decodeModelEnum(Number(knownEnum[1])));
   if (/^\d+$/.test(trimmed)) {
     const decoded = decodeModelEnum(Number(trimmed));
     if (decoded && isConcreteModel(decoded)) return normalizeModel(decoded);
@@ -298,13 +330,22 @@ export function resolveAgyModelName({
   placeholderMap = null,
 } = {}) {
   if (isConcreteModel(responseModel)) {
-    return normalizeModel(responseModel);
+    return responseModelName(responseModel, displayName);
   }
-  for (const candidate of [model, extraModelEnum, responseModel]) {
-    if (!candidate || isSentinelModel(candidate)) continue;
-    const mapped = lookupPlaceholder(candidate, placeholderMap);
-    if (mapped) return mapped;
-    if (isConcreteModel(candidate)) return normalizeModel(candidate);
+  if (displayName) {
+    const dynamic = learnedName(placeholderMap, displayKey(displayName));
+    if (isConcreteModel(dynamic)) return withDisplayEffort(dynamic, displayName);
+  }
+  const candidates = [model, extraModelEnum, responseModel].filter((key) => !isSentinelModel(key));
+  for (const candidate of candidates) {
+    const key = candidate.trim();
+    const dynamic = learnedName(placeholderMap, key) || learnedName(placeholderMap, key.toUpperCase());
+    if (isConcreteModel(dynamic)) return withDisplayEffort(dynamic, displayName);
+  }
+  for (const candidate of candidates) {
+    const mapped = lookupPlaceholder(candidate);
+    if (mapped) return withDisplayEffort(mapped, displayName);
+    if (isConcreteModel(candidate)) return withDisplayEffort(candidate, displayName);
   }
   const normDisplay = normalizeDisplayName(displayName);
   if (normDisplay && isConcreteModel(normDisplay)) {
@@ -324,6 +365,7 @@ export function splitModelEffort(rawModel) {
 
 function decodeModelUsage(buf) {
   let model = "";
+  let rawModel = "";
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -331,9 +373,13 @@ function decodeModelUsage(buf) {
   iterProtoFields(buf, (fn, wt, val) => {
     if (fn === 1 && wt === 0) {
       model = decodeModelEnum(val);
+      rawModel = rawModelEnum(val);
     } else if (fn === 1 && wt === 2) {
       const s = decodeUtf8(val).trim();
-      if (s) model = decodeModelEnum(s);
+      if (s) {
+        model = decodeModelEnum(s);
+        rawModel = rawModelEnum(s);
+      }
     } else if (fn === 2 && wt === 0) {
       inputTokens = toSafeNonNegInt(val);
     } else if (fn === 3 && wt === 0) {
@@ -345,7 +391,7 @@ function decodeModelUsage(buf) {
       if (s) requestId = s;
     }
   });
-  return { model, inputTokens, outputTokens, cacheReadTokens, requestId };
+  return { model, rawModel, inputTokens, outputTokens, cacheReadTokens, requestId };
 }
 
 export function decodeAgyStepMetadata(raw, fallbackIdx = null) {
@@ -356,6 +402,7 @@ export function decodeAgyStepMetadata(raw, fallbackIdx = null) {
   let completedAtMs = null;
   let modelUsage = null;
   let generatorModel = "";
+  let rawGeneratorModel = "";
   let stepIndex = fallbackIdx;
   let genMetadataIdx = null;
   let originCascadeId = "";
@@ -371,6 +418,7 @@ export function decodeAgyStepMetadata(raw, fallbackIdx = null) {
       modelUsage = decodeModelUsage(val);
     } else if (fn === 11 && wt === 0) {
       generatorModel = decodeModelEnum(val);
+      rawGeneratorModel = rawModelEnum(val);
     } else if (fn === 20 && wt === 2) {
       iterProtoFields(val, (sFn, sWt, sVal) => {
         if (sFn === 2 && sWt === 0) {
@@ -391,6 +439,7 @@ export function decodeAgyStepMetadata(raw, fallbackIdx = null) {
     completedAtMs,
     modelUsage,
     generatorModel,
+    rawGeneratorModel,
     stepIndex,
     genMetadataIdx,
     originCascadeId,
@@ -411,18 +460,21 @@ export function decodeAgyGenMetadata(raw) {
   const buf = toBytes(raw);
   if (!buf) return null;
   let model = "";
+  let rawModel = "";
   let usage = null;
   let ttftMs = null;
   let streamingDurationMs = null;
   let responseModel = "";
   let modelDisplayName = "";
   let extraModelEnum = "";
+  let rawExtraModelEnum = "";
 
   iterProtoFields(buf, (fn, wt, val) => {
     if (fn !== 1 || wt !== 2) return;
     iterProtoFields(val, (cFn, cWt, cVal) => {
       if (cFn === 3 && cWt === 0) {
         model = decodeModelEnum(cVal);
+        rawModel = rawModelEnum(cVal);
       } else if (cFn === 4 && cWt === 2) {
         usage = decodeModelUsage(cVal);
       } else if (cFn === 11 && cWt === 2) {
@@ -437,6 +489,7 @@ export function decodeAgyGenMetadata(raw) {
         if (k === "model_enum" || k === "model" || k === "model_id") {
           const decoded = decodeModelEnum(entry.value);
           if (decoded) extraModelEnum = decoded;
+          rawExtraModelEnum = rawModelEnum(entry.value);
         }
       } else if (cFn === 21 && cWt === 2) {
         modelDisplayName = decodeUtf8(cVal).trim();
@@ -450,26 +503,36 @@ export function decodeAgyGenMetadata(raw) {
 
   return {
     model,
+    rawModel,
     usage,
     ttftMs,
     streamingDurationMs,
     responseModel,
     modelDisplayName,
     extraModelEnum,
+    rawExtraModelEnum,
   };
 }
 
-function mergeGenPlaceholder(placeholderMap, gm) {
+function mergeGenPlaceholder(placeholderMap, gm, atMs, fromStep = false) {
   if (!gm || !isConcreteModel(gm.responseModel)) return;
-  const resolved = normalizeModel(gm.responseModel);
+  const resolved = responseModelName(gm.responseModel, gm.modelDisplayName);
   if (!resolved) return;
-  for (const key of [gm.model, gm.extraModelEnum, gm.usage?.model]) {
+  const keys = [gm.rawModel, gm.rawExtraModelEnum, gm.usage?.rawModel];
+  if (gm.modelDisplayName) keys.push(displayKey(gm.modelDisplayName));
+  for (const key of keys) {
     if (!key) continue;
     const trimmed = key.trim();
-    if (isPlaceholderModel(trimmed) && !isSentinelModel(trimmed)) {
-      placeholderMap.set(trimmed, resolved);
-      placeholderMap.set(trimmed.toUpperCase(), resolved);
+    if (!trimmed.startsWith("display:") && (!isPlaceholderModel(trimmed) || isSentinelModel(trimmed))) continue;
+    const normalizedKey = trimmed.startsWith("display:") ? trimmed : trimmed.toUpperCase();
+    const current = placeholderMap.get(normalizedKey);
+    if (current) {
+      const trusted = current.fromStep === true;
+      if (trusted && !fromStep) continue;
+      if (trusted === fromStep && current.atMs > atMs) continue;
+      if (trusted === fromStep && current.atMs === atMs && current.model >= resolved) continue;
     }
+    placeholderMap.set(normalizedKey, { model: resolved, atMs, fromStep });
   }
 }
 
@@ -635,7 +698,7 @@ function pickBetterStepEntry(prev, next) {
   return nextTokens >= prevTokens ? next : prev;
 }
 
-export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs = 0, nowMs = Date.now()) {
+export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs = 0, nowMs = Date.now(), learnedModels = null) {
   if (!isSqliteReadyForRead(dbPath)) {
     return { records: [], pendingCount: 0, readable: false };
   }
@@ -646,7 +709,7 @@ export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs =
 
   const normCid = String(sessionId || "").trim().toLowerCase();
   const genMap = new Map();
-  const placeholderMap = new Map();
+  const placeholderMap = learnedModels || new Map();
   let pendingCount = 0;
 
   try {
@@ -656,7 +719,6 @@ export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs =
         const gm = decodeAgyGenMetadata(row.data);
         if (!gm) continue;
         genMap.set(Number(row.idx), gm);
-        mergeGenPlaceholder(placeholderMap, gm);
       }
     } catch {}
 
@@ -667,9 +729,10 @@ export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs =
       return { records: [], pendingCount: 0, readable: false };
     }
 
+    const steps = learnedModels ? decodeSteps(stepRows) : Array.from(decodeSteps(stepRows));
+    if (!learnedModels) learnFromSteps(genMap, steps, normCid, fallbackAtMs, placeholderMap);
     const candidates = [];
-    for (const row of stepRows) {
-      const meta = decodeAgyStepMetadata(row.metadata, Number(row.idx));
+    for (const meta of steps) {
       if (!meta) continue;
       if (meta.originCascadeId && meta.originCascadeId !== normCid) continue;
       const usage = meta.modelUsage;
@@ -693,15 +756,14 @@ export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs =
 
       const rawModelResolved = resolveAgyModelName({
         responseModel: matchedGm?.responseModel || "",
-        model: matchedGm?.model || usage.model || meta.generatorModel || "",
-        extraModelEnum: matchedGm?.extraModelEnum || "",
+        model: matchedGm?.rawModel || usage.rawModel || meta.rawGeneratorModel || "",
+        extraModelEnum: matchedGm?.rawExtraModelEnum || "",
         displayName: matchedGm?.modelDisplayName || "",
         placeholderMap,
       });
 
-      const stepIndex = meta.stepIndex ?? Number(row.idx);
       candidates.push({
-        stepIndex,
+        stepIndex: meta.stepIndex,
         atMs,
         usage,
         matchedGm,
@@ -770,6 +832,52 @@ export function readConversationUsage(dbPath, agentId, sessionId, fallbackAtMs =
     });
 
     return { records, pendingCount, readable: true };
+  } finally {
+    try {
+      db.close();
+    } catch {}
+  }
+}
+
+function* decodeSteps(rows) {
+  for (const row of rows) {
+    yield decodeAgyStepMetadata(row.metadata, Number(row.idx));
+  }
+}
+
+function learnFromSteps(genMap, steps, sessionId, fallbackAtMs, learnedModels) {
+  const foreign = new Set();
+  const localTimes = new Map();
+  for (const meta of steps) {
+    if (!matchAgyStepGenMetadata(meta, genMap)) continue;
+    const idx = meta.genMetadataIdx ?? 0;
+    if (meta.originCascadeId && meta.originCascadeId !== sessionId) {
+      foreign.add(idx);
+      continue;
+    }
+    const time = meta.completedAtMs ?? meta.finishedGeneratingAtMs ?? meta.createdAtMs ?? 0;
+    localTimes.set(idx, Math.max(localTimes.get(idx) || 0, time));
+  }
+  for (const [idx, gm] of genMap) {
+    if (foreign.has(idx) && !localTimes.has(idx)) continue;
+    const time = localTimes.get(idx);
+    mergeGenPlaceholder(learnedModels, gm, time || fallbackAtMs, time > 0);
+  }
+}
+
+function learnConversationModels(dbPath, sessionId, fallbackAtMs, learnedModels) {
+  if (!isSqliteReadyForRead(dbPath)) return;
+  const db = openReadOnlyDb(dbPath);
+  if (!db) return;
+  try {
+    const genMap = new Map();
+    for (const row of db.query("SELECT idx, data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx ASC").all()) {
+      const gm = decodeAgyGenMetadata(row.data);
+      if (gm) genMap.set(Number(row.idx), gm);
+    }
+    const rows = db.query("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC").all();
+    learnFromSteps(genMap, decodeSteps(rows), sessionId.toLowerCase(), fallbackAtMs, learnedModels);
+  } catch {
   } finally {
     try {
       db.close();
@@ -877,12 +985,24 @@ export function loadReportedKeys(statePath) {
   }
 }
 
-export function saveReportedKeys(statePath, keysSet) {
+function loadLearnedModels(statePath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    return new Map(Object.entries(parsed.learned_models || {}).filter(([key, value]) =>
+      (key.startsWith("MODEL_") || key.startsWith("display:")) &&
+      value && isConcreteModel(value.model) && Number.isFinite(value.atMs) && value.atMs >= 0
+    ));
+  } catch {
+    return new Map();
+  }
+}
+
+export function saveReportedKeys(statePath, keysSet, learnedModels = loadLearnedModels(statePath)) {
   const dir = path.dirname(statePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpName = `.${path.basename(statePath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(dir, tmpName);
-  const content = JSON.stringify({ reported_keys: Array.from(keysSet).sort() }, null, 2) + "\n";
+  const content = JSON.stringify({ reported_keys: Array.from(keysSet).sort(), learned_models: Object.fromEntries(learnedModels) }, null, 2) + "\n";
   const retryDelays = [20, 50, 100];
   const retryCodes = new Set(["EPERM", "EBUSY", "EACCES"]);
   try {
@@ -906,6 +1026,15 @@ export function saveReportedKeys(statePath, keysSet) {
       fs.unlinkSync(tmpPath);
     } catch {}
     throw err;
+  }
+}
+
+function persistUsageState(ctx, statePath) {
+  try {
+    saveReportedKeys(statePath, ctx.reportedKeys, ctx.learnedModels);
+    ctx.stateDirty = false;
+  } catch {
+    ctx.stateDirty = true;
   }
 }
 
@@ -946,16 +1075,35 @@ export async function syncOnce(ctx = {}) {
     ctx.reportedKeys = loadReportedKeys(statePath);
   }
   const reportedKeys = ctx.reportedKeys;
+  if (!ctx.learnedModels) ctx.learnedModels = loadLearnedModels(statePath);
+  const learnedModels = ctx.learnedModels;
 
   const dbs = discoverConversationDbs(agentsDir);
   const toReport = [];
   const dbSigs = [];
   const livePaths = new Set();
+  const learnedSigs = new Map();
+
+  const initialModels = JSON.stringify(Array.from(learnedModels));
+  for (const info of dbs) {
+    const { sig, mtimeMs } = statSigOf(info.dbPath);
+    learnedSigs.set(info.dbPath, sig);
+    const cached = sigCache.get(info.dbPath);
+    if (!ctx.force && cached && !cached.hasPending && cached.sig === sig) continue;
+    learnConversationModels(info.dbPath, info.sessionId, mtimeMs, learnedModels);
+  }
+  if (ctx.stateDirty || JSON.stringify(Array.from(learnedModels)) !== initialModels) {
+    persistUsageState(ctx, statePath);
+  }
 
   for (const info of dbs) {
     livePaths.add(info.dbPath);
     const { sig, mtimeMs } = statSigOf(info.dbPath);
     const cached = sigCache.get(info.dbPath);
+    if (learnedSigs.get(info.dbPath) !== sig) {
+      sigCache.set(info.dbPath, { sig, hasPending: true });
+      continue;
+    }
     if (!ctx.force && cached && !cached.hasPending && cached.sig === sig) {
       continue;
     }
@@ -966,8 +1114,13 @@ export async function syncOnce(ctx = {}) {
       info.sessionId,
       mtimeMs,
       nowMs,
+      learnedModels,
     );
     if (!readable) {
+      sigCache.set(info.dbPath, { sig, hasPending: true });
+      continue;
+    }
+    if (statSigOf(info.dbPath).sig !== sig) {
       sigCache.set(info.dbPath, { sig, hasPending: true });
       continue;
     }
@@ -1025,9 +1178,7 @@ export async function syncOnce(ctx = {}) {
     for (const item of chunk) {
       reportedKeys.add(item.key);
     }
-    try {
-      saveReportedKeys(statePath, reportedKeys);
-    } catch {}
+    persistUsageState(ctx, statePath);
     reportedCount += chunk.length;
   }
 

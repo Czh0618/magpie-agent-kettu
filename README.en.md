@@ -8,7 +8,8 @@ Unofficial Magpie plugin integrating **Kettu** with a pure-proxy Agents-page tog
 
 - **Pure proxy with no default model**: Adds a `Kettu` toggle on Magpie's Agents page without a default LLM dropdown—Kettu keeps full model selection and coexists cleanly with terminal-native `Claude Code` and `Codex`.
 - **Isolated config directories + shared symlinks**: Prepares `~/.kettu/claude-config` and `~/.kettu/codex-home`, automatically symlinks shared rules, skills, plugins, and hooks, and routes traffic through `/agent/kettu` under unified `Kettu` routing and usage attribution.
-- **Built-in real-time usage reporting**: Starts and stops automatically with Magpie with zero extra setup; watches `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db` read-only and fills in canonical model names, `effort`, TTFT, and generation speed.
+- **Built-in real-time usage reporting**: Starts and stops automatically with Magpie with zero extra setup; watches `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db` read-only, fills in canonical model names, `effort`, TTFT, and generation speed, and dynamically learns new models and reasoning efforts.
+- **Responses tool-call ID sanitization**: Bundles `hooks.mjs` (`onRequest` gateway hook) to deterministically normalize non-standard `function_call` / `custom_tool_call` item IDs to `fc_` / `ctc_` prefixes with collision avoidance when resuming sessions across models, preventing upstream `400 invalid_id_prefix` errors.
 
 ## 2. Quick Start
 
@@ -32,7 +33,7 @@ magpie plugin add magpie-agent-kettu
 
 ### Step 2: Initialize isolated Kettu config directories (for Claude Code / Codex coexistence)
 
-Run the bundled idempotent sync script directly (no repository clone needed; original `~/.claude/*` and `~/.codex/*` files are never modified):
+Run the bundled sync script directly. Codex sync requires Python 3.11+ or the `tomli` package on older versions. To select a gateway explicitly, append the same option to both commands, for example `--gateway-url http://127.0.0.1:4567`.
 
 ```bash
 # macOS
@@ -46,7 +47,11 @@ python "$env:USERPROFILE\.config\magpie\plugins\node_modules\magpie-agent-kettu\
 python "$env:USERPROFILE\.config\magpie\plugins\node_modules\magpie-agent-kettu\sync-kettu-homes.py"
 ```
 
-This generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/config.toml`, symlinks shared rules, skills, plugins, and hooks, and rewrites the gateway prefix to `/agent/kettu`. On Windows without Administrator or Developer Mode privileges, directories fall back to NTFS Junctions and files fall back to hardlinks or copies.
+The script generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/config.toml` and shares rules, skills, plugins and hooks. Repeated runs preserve existing Kettu fields and fill missing fields from the source. Rebuilding TOML tables normalizes formatting and removes comments. Claude prefers the existing Kettu gateway and imports credentials only from the same origin. Codex adds `/agent/kettu` to the top-level `openai_base_url` and Magpie provider when they match the specified gateway. On Windows, directories fall back to NTFS junctions and files to hardlinks or tracked copies.
+
+When the destination URL is empty and you omit `--gateway-url`, Claude sync can inherit a local port from `/agent/claude`, `/agent/claude-code`, `/agent/claude_code`, or `/agent/kettu`. Specify custom Codex ports explicitly.
+
+On upgrade, the script recognizes hardlinks that still point to their source. On Windows it also tracks legacy copies whose contents and modification times match the source. It preserves other unverified files and reports conflicts.
 
 ### Step 3: Add custom agent instances in Kettu and enable the toggle
 
@@ -64,6 +69,7 @@ This generates `~/.kettu/claude-config/settings.json` and `~/.kettu/codex-home/c
 ## 4. How It Works & Safety
 
 - **Routing**: `agent.js` (with plugin `id: "kettu-app"` to avoid Magpie's reserved built-in ID `"kettu"`) manages only the `/agent/kettu` base URL and auth token in `~/.kettu/claude-config/settings.json` without locking a default model.
+- **Request hook**: `hooks.mjs` registers an async Magpie `onRequest` gateway hook that deterministically normalizes invalid or colliding `function_call` / `custom_tool_call` item IDs while keeping `call_id` and all restricted gateway fields intact, using a zero-rewrite fast path when requests are already valid.
 - **Real-time usage reporting**: `index.mjs` and `usage-reporter.mjs` run inside Magpie's built-in Bun plugin host (zero third-party dependencies, using only `bun:sqlite` and Node built-ins). They read `conversations/*.db` strictly read-only (with `immutable=1` fallback for closed WAL databases), report exclusively to the local loopback Magpie gateway (`POST /v1/magpie/usage/requests`), and stay idempotent via deterministic `rid` keys and `~/.kettu/magpie-agy-usage-state.json` (`0o600`).
 - **Safety**: Never modifies `~/.claude/*`, `~/.codex/*`, or Kettu application files, and never logs or uploads secrets.
 - **Platform support**: Verified end-to-end on macOS; Windows paths and fallback logic are adapted (pending verification on a physical Windows machine).

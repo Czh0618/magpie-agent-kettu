@@ -7,7 +7,9 @@ import { agent } from "./agent.js";
 import {
   DEFAULT_GATEWAY_ORIGIN,
   PENDING_GEN_METADATA_GRACE_MS,
+  decodeModelEnum,
   readConversationUsage,
+  resolveAgyModelName,
   resolveGatewayOrigin,
   syncOnce,
   toImmutableFileUri,
@@ -134,6 +136,205 @@ function createConvDb(dbPath, { wal = false } = {}) {
 }
 
 describe("usage-reporter.mjs", () => {
+  test("does not learn a foreign step's model for local or neighboring sessions", async () => {
+    await withTempDirAsync(async (home) => {
+      const dir = path.join(home, ".kettu", "agents", "antigravity~team", ".gemini", "antigravity-cli", "conversations");
+      const usage = encModelUsage({ modelEnum: 1559, inp: 3, requestId: "copied" });
+      const local = encModelUsage({ modelEnum: 1559, inp: 4, requestId: "local" });
+      const completedAtMs = 1700000000000;
+      for (const name of ["one", "two"]) {
+        const db = createConvDb(path.join(dir, name + ".db"));
+        if (name === "one") {
+          db.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0,
+            encGenMetadata({ modelEnum: 1559, usage, responseModel: "foreign-high" }));
+          db.query("INSERT INTO steps VALUES (?, ?)").run(0,
+            encStepMetadata({ usage, completedAtMs, originCascadeId: "foreign" }));
+        }
+        db.query("INSERT INTO steps VALUES (?, ?)").run(1,
+          encStepMetadata({ usage: local, completedAtMs, gmIdx: 1 }));
+        db.close();
+      }
+      const result = readConversationUsage(path.join(dir, "one.db"), "antigravity~team", "one");
+      expect(result.records[0].payload.req).toBe("unknown");
+      const sent = [];
+      await syncOnce({ home, fetchImpl: async (_, init) => {
+        sent.push(...JSON.parse(init.body));
+        return new Response("{}");
+      } });
+      expect(sent.map((item) => item.req)).toEqual(["unknown", "unknown"]);
+    });
+  });
+
+  test("fills a missing response effort from the display name without overriding an explicit effort", () => {
+    const displayName = "Gemini Neon (XHigh)";
+    expect(resolveAgyModelName({ responseModel: "gemini-4-neon", displayName })).toBe("gemini-4-neon-xhigh");
+    expect(resolveAgyModelName({ responseModel: "gemini-4-neon-low", displayName })).toBe("gemini-4-neon-low");
+  });
+
+  test("retries saving acknowledged keys on an idle scan before restart", async () => {
+    await withTempDirAsync(async (home) => {
+      const dir = path.join(home, ".kettu", "agents", "antigravity~team", ".gemini", "antigravity-cli", "conversations");
+      const statePath = path.join(home, "state.json");
+      const db = createConvDb(path.join(dir, "recover.db"));
+      const usage = encModelUsage({ modelEnum: 1535, inp: 7, requestId: "ack" });
+      db.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: 1700000000000, usage }));
+      db.close();
+      let posts = 0;
+      const fetchImpl = async () => {
+        posts++;
+        return new Response("{}");
+      };
+      const ctx = { home, statePath, fetchImpl, sigCache: new Map() };
+      fs.mkdirSync(statePath);
+      expect((await syncOnce(ctx)).reported).toBe(1);
+      fs.rmdirSync(statePath);
+      expect((await syncOnce(ctx)).reported).toBe(0);
+      expect((await syncOnce({ home, statePath, fetchImpl })).reported).toBe(0);
+      expect(posts).toBe(1);
+    });
+  });
+
+  test("uses display effort and exact display matches with a learned enum", () => {
+    const model = "MODEL_PLACEHOLDER_M535";
+    const displayName = "Gemini Neon (XHigh)";
+    const placeholderMap = new Map([[model, "gemini-4-neon"]]);
+    const args = { model, displayName, placeholderMap };
+    expect(resolveAgyModelName(args)).toBe("gemini-4-neon-xhigh");
+    placeholderMap.set(model, "gemini-4-neon-high");
+    placeholderMap.set("display:gemini neon (xhigh)", "canonical-neon-xhigh");
+    expect(resolveAgyModelName(args)).toBe("canonical-neon-xhigh");
+    expect(resolveAgyModelName({ ...args, responseModel: "actual-low" })).toBe("actual-low");
+  });
+
+  test("file timestamps cannot displace a model learned from a timed step after restart", async () => {
+    await withTempDirAsync(async (home) => {
+      const dir = path.join(home, ".kettu", "agents", "antigravity~test", ".gemini", "antigravity-cli", "conversations");
+      const statePath = path.join(home, ".kettu", "state.json");
+      const current = createConvDb(path.join(dir, "current.db"));
+      const usage = encModelUsage({ modelEnum: 1559, inp: 10, requestId: "current" });
+      current.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0,
+        encGenMetadata({ modelEnum: 1559, usage, responseModel: "current-high" }));
+      current.query("INSERT INTO steps VALUES (?, ?)").run(0,
+        encStepMetadata({ completedAtMs: 1700000000000, usage }));
+      current.close();
+      const fetchImpl = async () => new Response("{}");
+      await syncOnce({ home, statePath, fetchImpl });
+      fs.unlinkSync(path.join(dir, "current.db"));
+      const old = createConvDb(path.join(dir, "old.db"));
+      old.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0,
+        encGenMetadata({ modelEnum: 1559, responseModel: "old-low" }));
+      old.close();
+      await syncOnce({ home, statePath, fetchImpl });
+      const saved = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      expect(saved.learned_models.MODEL_PLACEHOLDER_M559.model).toBe("current-high");
+    });
+  });
+
+  test("learns known placeholder across databases before reporting and preserves mappings across restart", async () => {
+    await withTempDirAsync(async (tmp) => {
+      const agentsDir = path.join(tmp, ".kettu", "agents");
+      const convDir = path.join(agentsDir, "antigravity~team", ".gemini", "antigravity-cli", "conversations");
+      const statePath = path.join(tmp, ".kettu", "magpie-agy-usage-state.json");
+      const nowMs = 1_760_000_200_000;
+      const missing = createConvDb(path.join(convDir, "a-missing.db"));
+      const missingUsage = encModelUsage({ modelEnum: 1535, inp: 10, out: 2, requestId: "missing" });
+      missing.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: nowMs - 30_000, usage: missingUsage }));
+      missing.close();
+      const learned = createConvDb(path.join(convDir, "z-learned.db"));
+      const learnedUsage = encModelUsage({ modelEnum: 1535, inp: 20, out: 3, requestId: "learned" });
+      learned.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0, encGenMetadata({ modelEnum: 1535, usage: learnedUsage, responseModel: "gemini-4-neon-xhigh", displayName: "Gemini Neon (XHigh)" }));
+      learned.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: nowMs - 20_000, usage: learnedUsage }));
+      learned.close();
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      fs.writeFileSync(statePath, JSON.stringify({ reported_keys: ["legacy-key"] }));
+      const payloads = [];
+      const fetchImpl = async (_url, init) => {
+        payloads.push(...JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      };
+      const ctx = { home: tmp, agentsDir, statePath, fetchImpl, nowFn: () => nowMs, sigCache: new Map() };
+      expect((await syncOnce(ctx)).reported).toBe(2);
+      expect(payloads.find((item) => item.session === "a-missing").req).toBe("gemini-4-neon-xhigh");
+      expect(JSON.parse(fs.readFileSync(statePath, "utf8")).reported_keys).toContain("legacy-key");
+      fs.unlinkSync(path.join(convDir, "z-learned.db"));
+      const second = createConvDb(path.join(convDir, "b-restart.db"));
+      second.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: nowMs - 10_000, usage: missingUsage }));
+      second.close();
+      payloads.length = 0;
+      expect((await syncOnce({ ...ctx, reportedKeys: null, learnedModels: null, sigCache: new Map() })).reported).toBe(1);
+      expect(payloads[0].req).toBe("gemini-4-neon-xhigh");
+    });
+  });
+
+  test("preserves recognized display-name effort when no response model has been learned", () => {
+    expect(resolveAgyModelName({ model: "MODEL_PLACEHOLDER_M999", displayName: "Gemini Helium (XHigh)" })).toBe("gemini-helium-xhigh");
+    expect(resolveAgyModelName({ model: "MODEL_PLACEHOLDER_M535", displayName: "Gemini Neon (XHigh)" })).toBe("gemini-4-neon-xhigh");
+    expect(decodeModelEnum(246)).toBe("gemini-2.5-pro");
+  });
+
+  test("learns newer responses for enums with a built-in model name", () => {
+    withTempDir((tmp) => {
+      const dbPath = path.join(tmp, "enum.db");
+      const nowMs = 1_760_000_200_000;
+      const db = createConvDb(dbPath);
+      const usage = encModelUsage({ modelEnum: 246, inp: 3, out: 1, requestId: "first" });
+      db.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0, encGenMetadata({ modelEnum: 246, usage, responseModel: "new-gemini-high" }));
+      db.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: nowMs - 40_000, usage }));
+      db.query("INSERT INTO steps VALUES (?, ?)").run(1, encStepMetadata({ completedAtMs: nowMs - 30_000, usage: encModelUsage({ modelEnum: 246, inp: 4, out: 2, requestId: "second" }), gmIdx: 20 }));
+      db.close();
+      expect(readConversationUsage(dbPath, "antigravity~team", "enum", nowMs, nowMs).records[1].payload.req).toBe("new-gemini-high");
+    });
+  });
+
+  test("uses the newest response model and learns display names even when reporting fails", async () => {
+    await withTempDirAsync(async (tmp) => {
+      const agentsDir = path.join(tmp, ".kettu", "agents");
+      const convDir = path.join(agentsDir, "antigravity~team", ".gemini", "antigravity-cli", "conversations");
+      const statePath = path.join(tmp, ".kettu", "state.json");
+      const nowMs = 1_760_000_200_000;
+      for (const [sid, at, response] of [["a-new", nowMs - 20_000, "new-canonical-high"], ["z-old", nowMs - 30_000, "old-canonical-low"]]) {
+        const db = createConvDb(path.join(convDir, `${sid}.db`));
+        const usage = encModelUsage({ modelEnum: 1559, inp: 10, out: 2, requestId: sid });
+        db.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0, encGenMetadata({ modelEnum: 1559, usage, responseModel: response, displayName: "Model Name (High)" }));
+        db.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: at, usage }));
+        db.close();
+      }
+      const ctx = { home: tmp, agentsDir, statePath, fetchImpl: async () => { throw new Error("offline"); }, nowFn: () => nowMs, sigCache: new Map() };
+      expect((await syncOnce(ctx)).reported).toBe(0);
+      fs.unlinkSync(path.join(convDir, "a-new.db"));
+      fs.unlinkSync(path.join(convDir, "z-old.db"));
+      const db = createConvDb(path.join(convDir, "m-next.db"));
+      const usage = encModelUsage({ modelEnum: 1999, inp: 5, out: 2, requestId: "next" });
+      db.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0, encGenMetadata({ modelEnum: 1999, usage, displayName: "Model Name (High)" }));
+      db.query("INSERT INTO steps VALUES (?, ?)").run(0, encStepMetadata({ completedAtMs: nowMs - 10_000, usage }));
+      db.close();
+      const payloads = [];
+      const fresh = { ...ctx, reportedKeys: null, learnedModels: null, sigCache: new Map(), fetchImpl: async (_url, init) => {
+        payloads.push(...JSON.parse(init.body));
+        return new Response("{}", { status: 200 });
+      } };
+      expect((await syncOnce(fresh)).reported).toBe(1);
+      expect(payloads[0].req).toBe("new-canonical-high");
+    });
+  });
+
+  test("retries persisting learned mappings after a transient state write failure", async () => {
+    await withTempDirAsync(async (tmp) => {
+      const agentsDir = path.join(tmp, ".kettu", "agents");
+      const statePath = path.join(tmp, ".kettu", "state.json");
+      const dbPath = path.join(agentsDir, "antigravity~team", ".gemini", "antigravity-cli", "conversations", "learn.db");
+      const db = createConvDb(dbPath);
+      db.query("INSERT INTO gen_metadata VALUES (?, ?)").run(0, encGenMetadata({ modelEnum: 1559, responseModel: "gemini-helium-high" }));
+      db.close();
+      fs.mkdirSync(statePath, { recursive: true });
+      const ctx = { home: tmp, agentsDir, statePath, sigCache: new Map() };
+      expect((await syncOnce(ctx)).reported).toBe(0);
+      fs.rmdirSync(statePath);
+      expect((await syncOnce(ctx)).reported).toBe(0);
+      expect(JSON.parse(fs.readFileSync(statePath, "utf8")).learned_models.MODEL_PLACEHOLDER_M559.model).toBe("gemini-helium-high");
+    });
+  });
+
   test("decodes placeholder model, responseModel effort, timing, skips foreign originCascadeId, infers neighbor model, and defers fresh missing gen_metadata", () => {
     withTempDir((tmp) => {
       const sid = "sess-abc";

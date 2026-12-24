@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -13,6 +15,15 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 DEFAULT_GATEWAY_ROOT = "http://127.0.0.1:3425"
 AGENT_PREFIX = "/agent/kettu"
@@ -87,6 +98,32 @@ def resolve_link_target(link_path: Path) -> Path:
         return target.resolve(strict=False)
 
 
+def file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_sync_state(dst_root: Path) -> dict[str, dict[str, str]]:
+    path = dst_root / ".kettu-sync-state.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return entries if isinstance(entries, dict) else {}
+
+
+def save_sync_state(dst_root: Path, state: dict[str, dict[str, str]]) -> None:
+    atomic_write_text(
+        dst_root / ".kettu-sync-state.json",
+        json.dumps({"entries": state}, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+    )
+
+
 def create_link(src: Path, dst: Path) -> str:
     if os.name != "nt":
         dst.symlink_to(src)
@@ -126,6 +163,17 @@ def format_link_stats(stats: dict[str, int]) -> str:
     return f"{base}, {', '.join(extras)}" if extras else base
 
 
+def legacy_file_kind(src: Path, dst: Path) -> str | None:
+    if src.samefile(dst):
+        return "hardlink"
+    if sys.platform != "win32":
+        return None
+    original, copy = src.stat(), dst.stat()
+    if original.st_size != copy.st_size or original.st_mtime_ns != copy.st_mtime_ns:
+        return None
+    return "copied" if file_digest(src) == file_digest(dst) else None
+
+
 def sync_symlinks(
     src_root: Path,
     dst_root: Path,
@@ -141,6 +189,8 @@ def sync_symlinks(
         "hardlink": 0,
         "copied": 0,
     }
+    sync_state = load_sync_state(dst_root)
+    state_changed = False
     for name in names:
         src = src_root / name
         dst = dst_root / name
@@ -155,16 +205,62 @@ def sync_symlinks(
                 print(f"[warn] symlink target differs, skipped: {dst}")
             continue
         if dst.exists():
-            stats["conflict"] += 1
-            print(f"[warn] existing non-symlink entry, skipped: {dst}")
-            continue
-        stats["created"] += 1
-        if dry_run:
-            print(f"[dry-run] symlink {dst} -> {src}")
+            entry = sync_state.get(name)
+            if name not in sync_state and src.is_file() and dst.is_file():
+                kind = legacy_file_kind(src, dst)
+                if kind:
+                    stats["ok"] += 1
+                    if dry_run:
+                        print(f"[dry-run] track {kind}: {dst}")
+                    else:
+                        sync_state[name] = {"kind": kind, "digest": file_digest(dst)}
+                        state_changed = True
+                    continue
+            if not isinstance(entry, dict) or not dst.is_file() or not src.is_file():
+                stats["conflict"] += 1
+                print(f"[warn] existing non-symlink entry, skipped: {dst}")
+                continue
+            digest = file_digest(dst)
+            same_link = entry.get("kind") == "hardlink" and src.samefile(dst)
+            same_copy = entry.get("kind") == "copied" and digest == file_digest(src)
+            if same_link or same_copy:
+                if digest != entry.get("digest"):
+                    entry["digest"] = digest
+                    state_changed = True
+                stats["ok"] += 1
+                continue
+            if entry.get("kind") not in ("copied", "hardlink") or digest != entry.get("digest"):
+                stats["conflict"] += 1
+                print(f"[warn] modified or unverified file, skipped: {dst}")
+                continue
+            if dry_run:
+                print(f"[dry-run] refresh {dst}")
+                continue
+            with tempfile.TemporaryDirectory(dir=dst_root) as staging:
+                staged = Path(staging) / name
+                kind = create_link(src, staged)
+                if file_digest(dst) != entry["digest"] or is_link_or_junction(dst):
+                    stats["conflict"] += 1
+                    continue
+                os.replace(staged, dst)
+            stats["ok"] += 1
         else:
+            if dry_run:
+                stats["created"] += 1
+                print(f"[dry-run] symlink {dst} -> {src}")
+                continue
             kind = create_link(src, dst)
-            if kind in ("junction", "hardlink", "copied"):
-                stats[kind] += 1
+            stats["created"] += 1
+        if kind in ("junction", "hardlink", "copied"):
+            stats[kind] += 1
+        if kind in ("hardlink", "copied"):
+            sync_state[name] = {"kind": kind, "digest": file_digest(dst)}
+            state_changed = True
+        elif name in sync_state:
+            del sync_state[name]
+            state_changed = True
+    if state_changed and not dry_run:
+        save_sync_state(dst_root, sync_state)
     return stats
 
 
@@ -198,13 +294,63 @@ def atomic_write_text(target: Path, content: str, mode: int = 0o600) -> None:
             raise
 
 
-def rewrite_anthropic_base_url(current: object) -> str:
-    if isinstance(current, str) and current.strip():
-        base = current.strip().rstrip("/")
-        base = re.sub(r"/agent/[^/]+$", "", base).rstrip("/")
-        if base:
-            return f"{base}{AGENT_PREFIX}"
-    return f"{DEFAULT_GATEWAY_ROOT}{AGENT_PREFIX}"
+def local_origin(value: object) -> str | None:
+    if not isinstance(value, str) or any(char in value for char in "?#@\r\n\t"):
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return None
+    if not port or parsed.netloc.lower() not in {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}:
+        return None
+    return f"http://{parsed.netloc.lower()}"
+
+
+def gateway_origin(value: str) -> str:
+    origin = local_origin(value)
+    if not origin or value.rstrip("/").lower() != origin:
+        raise ValueError("Expected an HTTP loopback gateway origin with an explicit port")
+    return origin
+
+
+def merge_settings(source: dict, target: dict) -> dict:
+    merged = dict(source)
+    for key, value in target.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            value = merge_settings(merged[key], value)
+        merged[key] = value
+    return merged
+
+
+def claude_env(settings: dict) -> dict:
+    env = settings.get("env")
+    return env if isinstance(env, dict) else {}
+
+
+def merge_claude_env(source: dict, target: dict, gateway_root: str | None) -> dict:
+    gateway = gateway_origin(gateway_root) if gateway_root is not None else DEFAULT_GATEWAY_ROOT
+    url_key = "ANTHROPIC_BASE_URL"
+    target_url = target.get(url_key, "")
+    target_origin = local_origin(target_url)
+    if target_origin and target_url.rstrip("/") == target_origin + AGENT_PREFIX:
+        gateway = target_origin
+    elif gateway_root is None and (not isinstance(target_url, str) or not target_url.strip()):
+        source_url = source.get(url_key)
+        source_origin = local_origin(source_url)
+        if source_origin and urlsplit(source_url).path.rstrip("/") in {
+            "/agent/claude", "/agent/claude-code", "/agent/claude_code", AGENT_PREFIX
+        }:
+            gateway = source_origin
+    env = {**source, **target, url_key: gateway + AGENT_PREFIX}
+    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+        owner = target if key in target else source
+        url = owner.get(url_key, "")
+        if local_origin(url) != gateway or not re.fullmatch(r"(?:/agent/[^/]+)?/?", urlsplit(url).path):
+            env.pop(key, None)
+    return env
 
 
 def load_json_object(path: Path) -> dict | None:
@@ -216,7 +362,7 @@ def load_json_object(path: Path) -> dict | None:
     return data
 
 
-def sync_claude(home: Path, dry_run: bool) -> None:
+def sync_claude(home: Path, dry_run: bool, gateway_root: str | None = None) -> None:
     src_dir = home / ".claude"
     dst_dir = home / ".kettu" / "claude-config"
     print(f"== Claude Code: {dst_dir} ==")
@@ -245,31 +391,16 @@ def sync_claude(home: Path, dry_run: bool) -> None:
         return
 
     src_settings = load_json_object(src_settings_path)
-    dst_settings = load_json_object(dst_settings_path) if dst_settings_path.is_file() else None
-    merged = dict(src_settings)
-
-    removed_top_model = merged.pop("model", None) is not None
-    env_raw = merged.get("env")
-    env = dict(env_raw) if isinstance(env_raw, dict) else {}
+    dst_settings = load_json_object(dst_settings_path) or {}
+    removed_top_model = src_settings.pop("model", None) is not None
+    merged = merge_settings(src_settings, dst_settings)
+    env = merge_claude_env(claude_env(src_settings), claude_env(dst_settings), gateway_root)
 
     removed_bad_model_env = []
     for key in CLAUDE_MODEL_ENV_KEYS:
         if key in env and not isinstance(env[key], str):
             del env[key]
             removed_bad_model_env.append(key)
-
-    env["ANTHROPIC_BASE_URL"] = rewrite_anthropic_base_url(env.get("ANTHROPIC_BASE_URL"))
-
-    dst_env = dst_settings.get("env") if isinstance(dst_settings, dict) else None
-    if isinstance(dst_env, dict):
-        for key, val in dst_env.items():
-            if key in CLAUDE_MODEL_ENV_KEYS:
-                continue
-            if not (isinstance(val, str) and val.strip()):
-                continue
-            cur = env.get(key)
-            if cur is None or (isinstance(cur, str) and not cur.strip()):
-                env[key] = val
 
     merged["env"] = env
     serialized = json.dumps(merged, ensure_ascii=False, indent=2) + "\n"
@@ -288,43 +419,90 @@ def sync_claude(home: Path, dry_run: bool) -> None:
         print(f"wrote: {dst_settings_path}{summary}")
 
 
-def rewrite_codex_urls(content: str) -> tuple[str, int]:
-    content, n1 = re.subn(
-        r'(?<![A-Za-z0-9_])(openai_base_url\s*=\s*"https?://[^"/]+)(?:/agent/[^/]+)?(/backend-api/codex/?")',
-        rf"\1{AGENT_PREFIX}\2",
-        content,
-    )
-    content, n2 = re.subn(
-        r'(?<![A-Za-z0-9_])(base_url\s*=\s*"https?://[^"/]+)(?:/agent/[^/]+)?(/v1/?")',
-        rf"\1{AGENT_PREFIX}\2",
-        content,
-    )
-    return content, n1 + n2
+def parse_toml(content: str) -> dict:
+    if tomllib is None:
+        raise RuntimeError("Codex sync requires Python 3.11+ or tomli (python -m pip install tomli)")
+    return tomllib.loads(content)
 
 
-def split_toml_sections(content: str) -> list[tuple[str | None, list[str]]]:
-    sections: list[tuple[str | None, list[str]]] = []
-    current_header: str | None = None
-    current_lines: list[str] = []
-    header_re = re.compile(r"^\s*\[(.+)\]\s*$")
-
-    for line in content.splitlines(keepends=True):
-        m = header_re.match(line)
-        if m:
-            if current_header is not None or current_lines:
-                sections.append((current_header, current_lines))
-            current_header = m.group(1).strip()
-            current_lines = [line]
-        else:
-            current_lines.append(line)
-
-    if current_header is not None or current_lines:
-        sections.append((current_header, current_lines))
-    return sections
+def toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
-def escape_toml_basic_string(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+def toml_value(value) -> str:
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(value, dict):
+        pairs = [f"{toml_key(k)} = {toml_value(v)}" for k, v in value.items()]
+        return "{ " + ", ".join(pairs) + " }"
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, (bool, int, float)):
+        return str(value).lower()
+    return value.isoformat()
+
+
+def toml_tables(data: dict, prefix: str = "") -> list[str]:
+    lines = [f"[{prefix}]"] if prefix else []
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            lines.append(f"{toml_key(key)} = {toml_value(value)}")
+    for key, value in data.items():
+        if isinstance(value, dict):
+            path = f"{prefix}.{toml_key(key)}" if prefix else toml_key(key)
+            if lines:
+                lines.append("")
+            lines.extend(toml_tables(value, path))
+    return lines
+
+
+def render_toml(data: dict) -> str:
+    result = "\n".join(toml_tables(data)) + "\n"
+    parse_toml(result)
+    return result
+
+
+def rewrite_codex_urls(content: str, gateway_root: str = DEFAULT_GATEWAY_ROOT) -> tuple[str, int]:
+    origin = gateway_origin(gateway_root)
+    data = parse_toml(content)
+    provider = data.get("model_providers", {}).get("magpie", {})
+    changes = []
+    for table, key, suffix in (
+        (data, "openai_base_url", "/backend-api/codex"),
+        (provider, "base_url", "/v1"),
+    ):
+        url = table.get(key)
+        if local_origin(url) != origin:
+            continue
+        path = urlsplit(url).path
+        if not re.fullmatch(r"(?:/agent/[^/]+)*" + suffix + "/?", path):
+            continue
+        updated = origin + AGENT_PREFIX + suffix + ("/" if path.endswith("/") else "")
+        if url != updated:
+            table[key] = updated
+            changes.append((key, url, updated))
+    if not changes:
+        return content, 0
+    candidate = content
+    for key, old, new in changes:
+        pattern = rf"""(?m)^([ \t]*{key}[ \t]*=[ \t]*["']){re.escape(old)}(?=["'])"""
+        candidate = re.sub(pattern, lambda match: match[1] + new, candidate, count=1)
+    if parse_toml(candidate) == data:
+        return candidate, len(changes)
+    return render_toml(data), len(changes)
+
+
+def hook_suffix(key: str, path: str) -> str | None:
+    length = len(path)
+    if not key.startswith(":", length):
+        return None
+    prefix = key[:length]
+    if ntpath.splitdrive(path)[0]:
+        prefix = ntpath.normcase(prefix)
+        path = ntpath.normcase(path)
+    return key[length + 1:] if prefix == path else None
 
 
 def append_codex_hooks_state(
@@ -334,64 +512,38 @@ def append_codex_hooks_state(
     src_hooks_path: str | None = None,
     dst_hooks_path: str | None = None,
 ) -> tuple[str, int]:
-    if src_hooks_path is None:
+    if src_hooks_path is None or dst_hooks_path is None:
         if home is None:
-            raise ValueError("home or src_hooks_path must be provided")
-        src_hooks_path = str(home / ".codex" / "hooks.json")
-    if dst_hooks_path is None:
-        if home is None:
-            raise ValueError("home or dst_hooks_path must be provided")
-        dst_hooks_path = str(home / ".kettu" / "codex-home" / "hooks.json")
-
-    patterns = (
-        (
-            f'hooks.state."{escape_toml_basic_string(src_hooks_path)}:',
-            f'hooks.state."{escape_toml_basic_string(dst_hooks_path)}:',
-            '"',
-        ),
-        (
-            f"hooks.state.'{src_hooks_path}:",
-            f"hooks.state.'{dst_hooks_path}:",
-            "'",
-        ),
-    )
-
-    sections = split_toml_sections(content)
-    existing_headers = {h for h, _ in sections if h is not None}
-
-    additions: list[str] = []
-    for header, lines in sections:
-        if header is None:
+            raise ValueError("home or both hooks paths must be provided")
+        src_hooks_path = src_hooks_path or str(home / ".codex" / "hooks.json")
+        dst_hooks_path = dst_hooks_path or str(home / ".kettu" / "codex-home" / "hooks.json")
+    data = parse_toml(content)
+    states = data.get("hooks", {}).get("state", {})
+    existing = {hook_suffix(key, dst_hooks_path) for key in states}
+    additions = {}
+    for key, value in states.items():
+        suffix = hook_suffix(key, src_hooks_path)
+        if suffix is None or suffix in existing or not isinstance(value, dict):
             continue
-        target_header: str | None = None
-        for src_prefix, dst_prefix, quote in patterns:
-            if header.startswith(src_prefix) and header.endswith(quote):
-                suffix = header[len(src_prefix):]
-                target_header = f"{dst_prefix}{suffix}"
-                break
-        if target_header is None or target_header in existing_headers:
-            continue
-        body_lines = list(lines[1:])
-        while body_lines and not body_lines[-1].strip():
-            body_lines.pop()
-        block = f"[{target_header}]\n" + "".join(
-            line if line.endswith("\n") else line + "\n" for line in body_lines
-        )
-        additions.append(block)
-        existing_headers.add(target_header)
-
+        additions.setdefault(f"{dst_hooks_path}:{suffix}", value)
     if not additions:
         return content, 0
-
-    base = content.rstrip()
-    joined = "\n\n".join(additions)
-    updated = f"{base}\n\n{joined}" if base else joined
-    if not updated.endswith("\n"):
-        updated += "\n"
-    return updated, len(additions)
+    states.update(additions)
+    return render_toml(data), len(additions)
 
 
-def sync_codex(home: Path, dry_run: bool) -> None:
+def merge_toml_documents(source: str, destination: str | None) -> str:
+    defaults = parse_toml(source)
+    if not destination:
+        return source
+    existing = parse_toml(destination)
+    merged = merge_settings(defaults, existing)
+    if merged == existing:
+        return destination
+    return render_toml(merged)
+
+
+def sync_codex(home: Path, dry_run: bool, gateway_root: str = DEFAULT_GATEWAY_ROOT) -> None:
     src_dir = home / ".codex"
     dst_dir = home / ".kettu" / "codex-home"
     print(f"== Codex: {dst_dir} ==")
@@ -410,8 +562,10 @@ def sync_codex(home: Path, dry_run: bool) -> None:
         print(f"[warn] source config missing, skipped: {src_config_path}")
         return
 
-    content = src_config_path.read_text(encoding="utf-8")
-    content, rewritten_urls = rewrite_codex_urls(content)
+    source = src_config_path.read_text(encoding="utf-8")
+    existing = dst_config_path.read_text(encoding="utf-8") if dst_config_path.is_file() else None
+    content = merge_toml_documents(source, existing)
+    content, rewritten_urls = rewrite_codex_urls(content, gateway_root)
     content, added_hook_states = append_codex_hooks_state(content, home)
     summary = f" (rewritten_urls={rewritten_urls}, added_hooks_state={added_hook_states})"
 
@@ -431,11 +585,22 @@ def main() -> int:
         action="store_true",
         help="Print planned actions without writing to disk.",
     )
+    parser.add_argument(
+        "--gateway-url",
+        help="Magpie loopback gateway origin, for example http://127.0.0.1:3425.",
+    )
     args = parser.parse_args()
 
     home = Path.home()
-    sync_claude(home, args.dry_run)
-    sync_codex(home, args.dry_run)
+    try:
+        if args.gateway_url is not None:
+            gateway_origin(args.gateway_url)
+        if (home / ".codex/config.toml").is_file():
+            parse_toml("")
+    except (RuntimeError, ValueError) as exc:
+        parser.error(str(exc))
+    sync_claude(home, args.dry_run, args.gateway_url)
+    sync_codex(home, args.dry_run, args.gateway_url or DEFAULT_GATEWAY_ROOT)
     return 0
 
 
