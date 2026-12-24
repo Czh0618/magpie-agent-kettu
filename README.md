@@ -9,7 +9,6 @@
 - **无默认模型纯代理**：在 Magpie「智能体」页提供无默认 LLM 下拉框的 `Kettu` 开关，Kettu 保持自主选模，并与终端原生 `Claude Code` / `Codex` 共存零冲突。
 - **独立配置目录 + 共享资产软链**：为 Kettu 准备隔离的 `~/.kettu/claude-config` 与 `~/.kettu/codex-home`，自动软链共享 rules、skills、plugins、hooks 等资产，并将请求经 `/agent/kettu` 统一归入 `Kettu` 实时路由与用量分类。
 - **内置秒级实时用量上报**：随 Magpie 自动启停，零额外配置；直接只读监听 `~/.kettu/agents/antigravity~*/.gemini/*/conversations/*.db`，自动补齐规范模型名、`effort`、首字耗时与生成速度，并支持动态学习新模型与推理强度。
-- **Responses 请求工具 ID 清洗**：内置 `hooks.mjs`（`onRequest` 网关钩子），自动将跨模型切换续聊时遗留的非标准 `function_call` / `custom_tool_call` 条目 ID 规范化为 `fc_` / `ctc_` 前缀并处理冲突，避免上游 Responses API 报 `400 invalid_id_prefix`。
 
 ## 2. 快速安装
 
@@ -69,7 +68,6 @@ Claude 优先使用已配置的 Kettu 网关。目标地址为空且省略 `--ga
 ## 4. 工作原理与安全边界
 
 - **路由接管**：`agent.js`（插件 `id` 为 `"kettu-app"`，避开 Magpie 内置预留 ID `"kettu"`）仅维护 `~/.kettu/claude-config/settings.json` 中的 `/agent/kettu` 网关地址与鉴权键，不锁死默认模型。
-- **请求钩子**：`hooks.mjs` 注册 Magpie `onRequest` 异步网关钩子，仅在 Responses 请求存在非法或碰撞的 `function_call` / `custom_tool_call` 条目 ID 时确定性改写 `item.id`（保留 `call_id` 及全部受限字段不变）；无异常请求走零拷贝快速路径。
 - **实时用量上报**：`index.mjs` 与 `usage-reporter.mjs` 运行在 Magpie 内置 Bun 宿主中（零第三方依赖，仅使用 `bun:sqlite` 与 Node 标准库），严格以只读方式读取 `conversations/*.db`（含已关闭 WAL 数据库 `immutable=1` 回退），仅向本机 loopback Magpie 网关（`POST /v1/magpie/usage/requests`）上报，并通过确定性 `rid` 与 `~/.kettu/magpie-agy-usage-state.json`（`0o600`）实现幂等防重。
 - **数据安全**：全程不修改 `~/.claude/*`、`~/.codex/*` 与 Kettu 应用自身文件，不打印或上传任何密钥。
 - **平台支持**：macOS 已端到端实测通过；Windows 路径与回退逻辑已适配（待 Windows 实机验证）。
